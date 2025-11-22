@@ -1,0 +1,362 @@
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin
+import requests
+import pandas as pd
+import time
+import re
+
+class YearFilmScraper:
+    def __init__(self, base_url):
+        self.base_url = base_url.rstrip("/")
+        self.films = []
+        self.year_urls = []
+    
+    def fetch_page(self, url):
+        """Mengambil konten halaman web"""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        }
+        try:
+            r = requests.get(url, headers=headers, timeout=30)
+            r.raise_for_status()
+            return r.text
+        except Exception as e:
+            print(f"Error mengambil halaman {url}: {e}")
+            return None
+    
+    def get_all_years(self):
+        """Ambil semua tahun yang tersedia dari halaman year"""
+        year_page = f"{self.base_url}/year/"
+        print(f"Mengambil daftar tahun dari {year_page}...")
+        
+        html = self.fetch_page(year_page)
+        if html is None:
+            return []
+        
+        soup = BeautifulSoup(html, "html.parser")
+        
+        year_links = []
+        
+        # Cari semua link dengan /year/ di href
+        for a in soup.select("a[href*='/year/']"):
+            href = a.get("href", "")
+            if href and "/year/" in href:
+                if href.startswith("http"):
+                    full_url = href
+                else:
+                    full_url = urljoin(self.base_url, href)
+                
+                # Filter agar bukan halaman pagination
+                if "/page/" not in full_url:
+                    year_text = a.get_text(strip=True)
+                    
+                    # Ekstrak tahun dari URL jika tidak ada di text
+                    year_match = re.search(r'/year/(\d{4})/?', full_url)
+                    if year_match:
+                        year_num = year_match.group(1)
+                        year_links.append({
+                            "year": year_num,
+                            "url": full_url
+                        })
+        
+        # Remove duplikat dan sort berdasarkan tahun
+        seen = set()
+        unique_years = []
+        for y in year_links:
+            if y["url"] not in seen:
+                seen.add(y["url"])
+                unique_years.append(y)
+        
+        # Sort dari tahun terbaru ke terlama
+        unique_years.sort(key=lambda x: x["year"], reverse=True)
+        
+        print(f"Ditemukan {len(unique_years)} tahun")
+        return unique_years
+    
+    def parse_list_page(self, html, year=""):
+        """Parsing semua film di 1 halaman tahun"""
+        soup = BeautifulSoup(html, "html.parser")
+        articles = soup.select("article[itemtype='https://schema.org/Movie']")
+        
+        for art in articles:
+            data = {}
+            
+            # Tahun
+            data["year"] = year
+            
+            # Genre
+            meta = art.find("meta", itemprop="genre")
+            data["genre"] = meta["content"] if meta else ""
+            
+            # Detail URL
+            a = art.find("a", itemprop="url")
+            if a:
+                href = a.get("href", "")
+                if href.startswith("http"):
+                    data["url"] = href
+                else:
+                    data["url"] = urljoin(self.base_url, href)
+            else:
+                data["url"] = ""
+            
+            # Judul
+            h3 = art.find("h3")
+            data["title"] = h3.get_text(strip=True) if h3 else ""
+            
+            # Poster
+            img = art.find("img")
+            data["poster"] = img.get("src", "") if img else ""
+            
+            # Rating
+            rating_span = art.find("span", class_="rating")
+            if rating_span:
+                data["rating"] = rating_span.get_text(strip=True)
+            else:
+                data["rating"] = ""
+            
+            # Durasi
+            duration_span = art.find("span", class_="duration")
+            if duration_span:
+                data["duration"] = duration_span.get_text(strip=True)
+            else:
+                data["duration"] = ""
+            
+            self.films.append(data)
+    
+    def get_total_pages(self, html):
+        """Deteksi total halaman otomatis"""
+        soup = BeautifulSoup(html, "html.parser")
+        h3 = soup.find("h3")
+        if not h3:
+            return 1
+        
+        text = h3.get_text(strip=True)
+        # contoh: "Halaman 1 dari 250 total halaman"
+        match = re.search(r"Halaman\s+\d+\s+dari\s+(\d+)", text)
+        if match:
+            return int(match.group(1))
+        return 1
+    
+    def scrape_single_year(self, year_url, year, delay=0.5):
+        """Scrape satu tahun"""
+        print(f"\n{'='*60}")
+        print(f"TAHUN: {year}")
+        print(f"URL: {year_url}")
+        print(f"{'='*60}")
+        
+        html = self.fetch_page(year_url)
+        if html is None:
+            return
+        
+        total_pages = self.get_total_pages(html)
+        print(f"Total halaman: {total_pages}")
+        
+        # Parse halaman 1
+        self.parse_list_page(html, year)
+        
+        # Parse halaman berikutnya
+        for page in range(2, total_pages + 1):
+            url = f"{year_url.rstrip('/')}/page/{page}/"
+            print(f"  Mengambil halaman {page}/{total_pages}...")
+            html = self.fetch_page(url)
+            if html:
+                self.parse_list_page(html, year)
+            time.sleep(delay)
+        
+        print(f"Film dari tahun {year}: selesai")
+    
+    def scrape_all_years(self, delay=0.5, start_year=None, end_year=None):
+        """Scrape semua tahun atau range tahun tertentu"""
+        years = self.get_all_years()
+        
+        if not years:
+            print("Tidak ada tahun ditemukan!")
+            return
+        
+        # Filter berdasarkan range tahun jika ada
+        if start_year or end_year:
+            filtered_years = []
+            for y in years:
+                year_num = int(y["year"])
+                if start_year and year_num < start_year:
+                    continue
+                if end_year and year_num > end_year:
+                    continue
+                filtered_years.append(y)
+            years = filtered_years
+        
+        print(f"\nAkan melakukan scraping untuk {len(years)} tahun")
+        print("Daftar tahun:")
+        for i, y in enumerate(years, 1):
+            print(f"  {i}. {y['year']}")
+        
+        input("\nTekan Enter untuk melanjutkan...")
+        
+        for i, year_data in enumerate(years, 1):
+            print(f"\n[{i}/{len(years)}] Memproses tahun: {year_data['year']}")
+            self.scrape_single_year(year_data['url'], year_data['year'], delay)
+            time.sleep(delay * 2)  # Delay lebih lama antar tahun
+        
+        print(f"\n{'='*60}")
+        print(f"SELESAI! Total film: {len(self.films)}")
+        print(f"{'='*60}")
+    
+    def scrape_detail_page(self, film_url):
+        """Scrape detail tambahan dari halaman film individu"""
+        detail_data = {}
+        
+        if not film_url:
+            return detail_data
+        
+        html = self.fetch_page(film_url)
+        if not html:
+            return detail_data
+        
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+            
+            # Judul bersih
+            h1_tag = soup.find('h1')
+            if h1_tag:
+                title_text = h1_tag.get_text(strip=True)
+                detail_data['title_clean'] = title_text.replace('Nonton ', '').replace(' Sub Indo di Lk21', '')
+            
+            # Info tag (rating, kualitas, resolusi, durasi)
+            info_tag = soup.find('div', class_='info-tag')
+            if info_tag:
+                for span in info_tag.find_all('span'):
+                    text = span.get_text(strip=True)
+                    if 'fa-star' in str(span) or (text and text[0].isdigit() and '.' in text):
+                        detail_data['rating_detail'] = text
+                    elif text in ['WEBDL', 'HD', 'SD', 'CAM', 'TS', 'BLURAY', 'HDRIP']:
+                        detail_data['quality'] = text
+                    elif 'p' in text.lower():
+                        detail_data['resolution'] = text
+                    elif 'h' in text.lower() and 'm' in text.lower():
+                        detail_data['duration_detail'] = text
+            
+            # Country & Genre
+            tag_list = soup.find('div', class_='tag-list')
+            if tag_list:
+                countries = []
+                genres = []
+                for tag in tag_list.find_all('a', href=True):
+                    href = tag['href']
+                    text = tag.get_text(strip=True)
+                    if '/country/' in href:
+                        countries.append(text)
+                    elif '/genre/' in href:
+                        genres.append(text)
+                if countries:
+                    detail_data['countries'] = ', '.join(countries)
+                if genres:
+                    detail_data['genres_detail'] = ', '.join(genres)
+            
+            # Sinopsis
+            synopsis_div = soup.find('div', class_='synopsis')
+            if synopsis_div:
+                detail_data['synopsis'] = synopsis_div.get('data-full', synopsis_div.get_text(strip=True))
+            
+            # Detail informasi
+            detail_div = soup.find('div', class_='detail')
+            if detail_div:
+                for p in detail_div.find_all('p'):
+                    span = p.find('span')
+                    if not span:
+                        continue
+                    
+                    label = span.get_text(strip=True).rstrip(':')
+                    links = p.find_all('a')
+                    
+                    if links:
+                        value = ', '.join([a.get_text(strip=True) for a in links])
+                    else:
+                        value = ''
+                        next_node = span.next_sibling
+                        while next_node:
+                            if isinstance(next_node, str):
+                                value += next_node.strip()
+                            next_node = next_node.next_sibling
+                    
+                    if 'Subtitle' in label:
+                        detail_data['subtitle'] = value
+                    elif 'Sutradara' in label or 'Director' in label:
+                        detail_data['director'] = value
+                    elif 'Bintang Film' in label or 'Cast' in label:
+                        detail_data['actors'] = value
+                    elif 'Negara' in label and 'countries' not in detail_data:
+                        detail_data['countries'] = value
+                    elif 'Release' in label:
+                        detail_data['release_date'] = value
+        
+        except Exception as e:
+            print(f"      Error parsing detail: {e}")
+        
+        return detail_data
+    
+    def scrape_with_details(self, delay=0.5):
+        """Scrape detail untuk setiap film"""
+        if not self.films:
+            print("Tidak ada film untuk di-scrape detailnya")
+            return
+        
+        print(f"\nMengambil detail untuk {len(self.films)} film...")
+        for i, film in enumerate(self.films, 1):
+            if film.get('url'):
+                print(f"  [{i}/{len(self.films)}] {film.get('title', 'Unknown')}")
+                detail_data = self.scrape_detail_page(film['url'])
+                film.update(detail_data)
+                time.sleep(delay)
+    
+    def save_csv(self, filename="all_years_films.csv"):
+        if not self.films:
+            print("Tidak ada data untuk disimpan.")
+            return
+        
+        df = pd.DataFrame(self.films)
+        
+        # Remove duplikat berdasarkan URL
+        df_unique = df.drop_duplicates(subset=['url'], keep='first')
+        
+        df_unique.to_csv(filename, index=False, encoding="utf-8-sig")
+        print(f"\nData disimpan ke {filename}")
+        print(f"Total film unik: {len(df_unique)}")
+        print(f"Duplikat dihapus: {len(df) - len(df_unique)}")
+        
+        # Statistik per tahun
+        print("\nStatistik per tahun:")
+        year_counts = df_unique['year'].value_counts().sort_index(ascending=False)
+        for year, count in year_counts.items():
+            print(f"  {year}: {count} film")
+    
+    def display_preview(self, n=10):
+        """Tampilkan preview data"""
+        if self.films:
+            df = pd.DataFrame(self.films)
+            print(f"\n=== PREVIEW DATA ({n} film pertama) ===")
+            print(df.head(n).to_string(index=False))
+
+
+# ================================
+# PEMAKAIAN
+# ================================
+if __name__ == "__main__":
+    base_url = "https://tv6.lk21official.cc"
+    
+    scraper = YearFilmScraper(base_url)
+    
+    # PILIHAN 1: Scrape SEMUA tahun (list page saja, tanpa detail)
+    scraper.scrape_all_years(delay=0.5)
+    
+    # PILIHAN 2: Scrape tahun tertentu saja (misalnya 2020-2024)
+    # scraper.scrape_all_years(delay=0.5, start_year=2020, end_year=2024)
+    
+    # PILIHAN 3: Scrape dengan detail lengkap setiap film (SANGAT LAMA!)
+    # scraper.scrape_all_years(delay=0.5)
+    # scraper.scrape_with_details(delay=1)  # Ambil detail setiap film
+    
+    # Preview data
+    scraper.display_preview(10)
+    
+    # Simpan ke CSV
+    scraper.save_csv("all_films_by_year.csv")

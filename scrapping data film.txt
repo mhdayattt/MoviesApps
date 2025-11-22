@@ -1,0 +1,381 @@
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin
+import requests
+import pandas as pd
+from datetime import datetime
+import re
+import time
+
+class FilmScraper:
+    def __init__(self, url):
+        self.url = url
+        self.data = []
+
+    def fetch_page(self, url=None):
+        """Mengambil konten halaman web"""
+        if url is None:
+            url = self.url
+
+        try:
+            headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            }
+            response = requests.get(url, headers=headers, timeout=30)
+            response.raise_for_status()
+            return response.text
+        except requests.exceptions.RequestException as e:
+            print(f"Error mengambil halaman {url}: {e}")
+            return None
+
+    def parse_html(self, html_content):
+        """Parsing HTML dan ekstrak data dari halaman utama"""
+        soup = BeautifulSoup(html_content, 'html.parser')
+
+        widgets = soup.find_all('div', class_='widget', attrs={'data-type': True})
+
+        for widget in widgets:
+            category = widget.get('data-type', 'unknown')
+
+            header_div = widget.find('div', class_='header')
+            category_title = 'Unknown'
+            if header_div:
+                h2_tag = header_div.find('h2')
+                if h2_tag:
+                    category_title = h2_tag.get_text(strip=True)
+
+            sliders = widget.find_all('li', class_='slider')
+
+            for slider in sliders:
+                film_data = {
+                    'category': category,
+                    'category_title': category_title
+                }
+
+                # Ekstrak poster image
+                picture = slider.find('picture')
+                if picture:
+                    source = picture.find('source', type='image/webp')
+                    if source and source.get('srcset'):
+                        film_data['poster_url'] = source.get('srcset')
+                    else:
+                        img = picture.find('img')
+                        if img:
+                            film_data['poster_url'] = img.get('src', '')
+                else:
+                    film_data['poster_url'] = ''
+
+                # Ekstrak URL detail film
+                link_tag = slider.find('a', href=True)
+                if link_tag:
+                    href = link_tag['href']
+                    if href.startswith('http'):
+                        film_data['url'] = href
+                    elif href.startswith('/'):
+                        film_data['url'] = urljoin(self.url, href)
+                    else:
+                        film_data['url'] = urljoin(self.url, '/' + href)
+                else:
+                    film_data['url'] = ''
+
+                # Ekstrak rating
+                rating_span = slider.find('span', class_='rating')
+                if rating_span:
+                    rating_text = rating_span.get_text(strip=True).replace('::before', '').strip()
+                    film_data['rating'] = rating_text
+                else:
+                    film_data['rating'] = ''
+
+                # Ekstrak tahun
+                year_span = slider.find('span', class_='year')
+                if year_span:
+                    film_data['year'] = year_span.get_text(strip=True)
+                else:
+                    film_data['year'] = ''
+
+                # Ekstrak episode
+                episode_span = slider.find('span', class_='episode')
+                if episode_span:
+                    episode_text = episode_span.get_text(strip=True)
+                    if 'EPS' in episode_text.upper():
+                        eps_match = re.search(r'EPS[:\s]*(\d+)', episode_text, re.IGNORECASE)
+                        film_data['episode'] = eps_match.group(1) if eps_match else ''
+                    else:
+                        strong_tag = episode_span.find('strong')
+                        film_data['episode'] = strong_tag.get_text(strip=True) if strong_tag else ''
+                else:
+                    film_data['episode'] = ''
+
+                # Ekstrak season
+                season_text = ''
+                all_spans = slider.find_all('span', class_='duration')
+                for span in all_spans:
+                    if not span.get('itemprop'):
+                        text = span.get_text(strip=True)
+                        season_match = re.search(r'(S\.\d+)', text)
+                        if season_match:
+                            season_text = season_match.group(1)
+                            break
+                film_data['season'] = season_text
+
+                # Ekstrak durasi
+                duration_span = slider.find('span', class_='duration', itemprop='duration')
+                if duration_span:
+                    film_data['duration'] = duration_span.get_text(strip=True)
+                else:
+                    film_data['duration'] = ''
+
+                # Ekstrak judul
+                title_h3 = slider.find('h3', class_='poster-title')
+                if title_h3:
+                    film_data['title'] = title_h3.get_text(strip=True)
+                else:
+                    film_data['title'] = ''
+
+                # Ekstrak genre
+                genre_div = slider.find('div', class_='genre')
+                if genre_div:
+                    film_data['genre'] = genre_div.get_text(strip=True)
+                else:
+                    film_data['genre'] = ''
+
+                self.data.append(film_data)
+
+        return self.data
+
+    def scrape_detail_page(self, film_url):
+        """Scrape detail tambahan dari halaman film individu"""
+        detail_data = {}
+
+        if not film_url:
+            return detail_data
+
+        html_content = self.fetch_page(film_url)
+        if not html_content:
+            return detail_data
+
+        try:
+            soup = BeautifulSoup(html_content, 'html.parser')
+
+            # Judul bersih dari H1
+            h1_tag = soup.find('h1')
+            if h1_tag:
+                title_text = h1_tag.get_text(strip=True)
+                detail_data['title_clean'] = title_text.replace('Nonton ', '').replace(' Sub Indo di Lk21', '')
+
+            # Info tag (rating, kualitas, resolusi, durasi)
+            info_tag = soup.find('div', class_='info-tag')
+            if info_tag:
+                for span in info_tag.find_all('span'):
+                    text = span.get_text(strip=True)
+                    if 'fa-star' in str(span) or (text and text[0].isdigit() and '.' in text):
+                        detail_data['rating_detail'] = text
+                    elif text in ['WEBDL', 'HD', 'SD', 'CAM', 'TS', 'BLURAY', 'HDRIP']:
+                        detail_data['quality'] = text
+                    elif 'p' in text.lower():
+                        detail_data['resolution'] = text
+                    elif 'h' in text.lower() and 'm' in text.lower():
+                        detail_data['duration'] = text
+
+            # Country & Genre dari tag-list
+            tag_list = soup.find('div', class_='tag-list')
+            if tag_list:
+                countries = []
+                genres = []
+                for tag in tag_list.find_all('a', href=True):
+                    href = tag['href']
+                    text = tag.get_text(strip=True)
+                    if '/country/' in href:
+                        countries.append(text)
+                    elif '/genre/' in href:
+                        genres.append(text)
+                if countries:
+                    detail_data['countries'] = ', '.join(countries)
+                if genres:
+                    detail_data['genres_detail'] = ', '.join(genres)
+
+            # URL download
+            download_btn = soup.find('a', class_='btn', href=True, title=lambda x: x and 'Download' in x)
+            if download_btn:
+                detail_data['download_url'] = download_btn['href']
+
+            # Sinopsis lengkap
+            synopsis_div = soup.find('div', class_='synopsis')
+            if synopsis_div:
+                detail_data['synopsis_full'] = synopsis_div.get('data-full', synopsis_div.get_text(strip=True))
+
+            # Detail informasi
+            detail_div = soup.find('div', class_='detail')
+            if detail_div:
+                for p in detail_div.find_all('p'):
+                    span = p.find('span')
+                    if not span:
+                        continue
+
+                    label = span.get_text(strip=True).rstrip(':')
+                    links = p.find_all('a')
+
+                    if links:
+                        value = ', '.join([a.get_text(strip=True) for a in links])
+                    else:
+                        # Ambil text setelah span
+                        value = ''
+                        next_node = span.next_sibling
+                        while next_node:
+                            if isinstance(next_node, str):
+                                value += next_node.strip()
+                            next_node = next_node.next_sibling
+
+                    if 'Subtitle' in label:
+                        detail_data['subtitle'] = value
+                    elif 'Sutradara' in label or 'Director' in label:
+                        detail_data['director'] = value
+                    elif 'Bintang Film' in label or 'Cast' in label:
+                        detail_data['actors'] = value
+                    elif 'Negara' in label and 'countries' not in detail_data:
+                        detail_data['countries'] = value
+                    elif 'Votes' in label:
+                        detail_data['votes'] = value
+                    elif 'Release' in label:
+                        detail_data['release_date'] = value
+                    elif 'Updated' in label:
+                        detail_data['updated_date'] = value
+
+            # URLs player
+            player_options = soup.find('div', class_='player-options')
+            if player_options:
+                for link in player_options.find_all('a', attrs={'data-url': True, 'data-server': True}):
+                    server = link['data-server']
+                    url = link['data-url']
+                    detail_data[f'player_{server}'] = url
+
+            # Poster URL alternatif (kualitas tinggi)
+            movie_info = soup.find('div', class_='movie-info')
+            if movie_info:
+                poster_img = movie_info.find('img', alt=True, src=True)
+                if poster_img:
+                    detail_data['poster_url_detail'] = poster_img['src']
+
+        except Exception as e:
+            print(f"      Error parsing detail page: {e}")
+
+        return detail_data
+
+    def scrape(self, scrape_details=False, delay=0.5):
+        """Menjalankan proses scraping lengkap"""
+        print("Memulai scraping...")
+        html_content = self.fetch_page()
+
+        if html_content:
+            self.parse_html(html_content)
+            print(f"Berhasil mengambil {len(self.data)} data film dari halaman utama")
+
+            if scrape_details and self.data:
+                print("\nMengambil detail untuk setiap film...")
+                for i, film in enumerate(self.data, 1):
+                    if film.get('url'):
+                        print(f"  [{i}/{len(self.data)}] {film.get('title', 'Unknown')}")
+                        detail_data = self.scrape_detail_page(film['url'])
+                        film.update(detail_data)
+                        if delay > 0:
+                            time.sleep(delay)
+
+            return self.data
+        else:
+            print("Gagal mengambil data")
+            return []
+
+    def save_to_csv(self, filename='film_data.csv'):
+        """Menyimpan data ke file CSV"""
+        if self.data:
+            df = pd.DataFrame(self.data)
+            df.to_csv(filename, index=False, encoding='utf-8-sig')
+            print(f"Data berhasil disimpan ke {filename}")
+            print(f"Total kolom: {len(df.columns)}")
+            print(f"Total baris: {len(df)}")
+        else:
+            print("Tidak ada data untuk disimpan")
+
+    def save_to_excel(self, filename='film_data.xlsx'):
+        """Menyimpan data ke file Excel"""
+        if self.data:
+            df = pd.DataFrame(self.data)
+            df.to_excel(filename, index=False, engine='openpyxl')
+            print(f"Data berhasil disimpan ke {filename}")
+            print(f"Total kolom: {len(df.columns)}")
+            print(f"Total baris: {len(df)}")
+        else:
+            print("Tidak ada data untuk disimpan")
+
+    def display_data(self, max_rows=10):
+        """Menampilkan data dalam format tabel"""
+        if self.data:
+            df = pd.DataFrame(self.data)
+            print("\n=== DATA FILM (10 baris pertama) ===")
+            print(df.head(max_rows).to_string(index=False))
+        else:
+            print("Tidak ada data untuk ditampilkan")
+
+    def get_by_category(self, category):
+        """Filter data berdasarkan kategori"""
+        if self.data:
+            filtered = [item for item in self.data if item['category'] == category]
+            return pd.DataFrame(filtered)
+        return pd.DataFrame()
+
+    def get_categories(self):
+        """Mendapatkan daftar kategori yang tersedia"""
+        if self.data:
+            return list(set(item['category'] for item in self.data))
+        return []
+
+    def get_columns(self):
+        """Mendapatkan daftar semua kolom yang tersedia"""
+        if self.data:
+            return list(self.data[0].keys()) if self.data else []
+        return []
+
+
+# Contoh penggunaan
+if __name__ == "__main__":
+    # URL target
+    url = "https://tv6.lk21official.cc/"  # Ganti dengan URL yang sesuai
+
+    scraper = FilmScraper(url)
+
+    # Jalankan scraping dengan detail page (scrape_details=True)
+    # delay=0.5 untuk menghindari overload server
+    data = scraper.scrape(scrape_details=True, delay=0.5)
+
+    # Tampilkan preview data
+    scraper.display_data()
+
+    # Tampilkan kategori yang tersedia
+    print("\n=== KATEGORI TERSEDIA ===")
+    categories = scraper.get_categories()
+    for cat in categories:
+        print(f"- {cat}")
+
+    # Tampilkan kolom yang tersedia
+    print("\n=== KOLOM DATA ===")
+    columns = scraper.get_columns()
+    for i, col in enumerate(columns, 1):
+        print(f"{i:2d}. {col}")
+
+    # Filter berdasarkan kategori tertentu
+    if categories:
+        print(f"\n=== DATA KATEGORI: {categories[0]} ===")
+        df_category = scraper.get_by_category(categories[0])
+        if not df_category.empty:
+            print(df_category.head(3).to_string(index=False))
+
+    # Simpan ke CSV
+    scraper.save_to_csv('film_data_complete.csv')
+
+    # Simpan ke Excel (opsional)
+    # scraper.save_to_excel('film_data_complete.xlsx')
+
+    # Akses data individual
+    print("\n=== CONTOH DATA PERTAMA ===")
+    if data:
+        for key, value in list(data[0].items())[:10]:  # Tampilkan 10 kolom pertama
+            print(f"{key}: {value}")

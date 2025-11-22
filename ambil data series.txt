@@ -1,0 +1,462 @@
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin
+import requests
+import pandas as pd
+import time
+import re
+
+class SeriesScraper:
+    def __init__(self, base_url, debug=False):
+        self.base_url = base_url.rstrip("/")
+        self.series = []
+        self.debug = debug
+        self.session = requests.Session()
+        
+    def log(self, message, level="INFO"):
+        """Logging dengan level"""
+        if self.debug or level in ["ERROR", "SUCCESS"]:
+            prefix = f"[{level}]"
+            print(f"{prefix} {message}")
+    
+    def fetch_page(self, url):
+        """Mengambil konten halaman web"""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.5",
+            "Connection": "keep-alive",
+        }
+        
+        try:
+            self.log(f"Fetching: {url}")
+            r = self.session.get(url, headers=headers, timeout=30)
+            r.raise_for_status()
+            self.log(f"✓ Success ({len(r.text)} chars)")
+            return r.text
+        except Exception as e:
+            self.log(f"✗ Error: {str(e)}", "ERROR")
+            return None
+    
+    def parse_content_list(self, html, category_name=""):
+        """Parse series dari halaman list"""
+        if not html:
+            return 0
+        
+        soup = BeautifulSoup(html, "html.parser")
+        found_count = 0
+        
+        widgets = soup.find_all("div", class_="widget")
+        
+        for widget in widgets:
+            widget_type = widget.get("data-type", "unknown")
+            
+            header = widget.find("div", class_="header")
+            if header:
+                h2 = header.find("h2")
+                widget_title = h2.get_text(strip=True) if h2 else category_name
+            else:
+                widget_title = category_name
+            
+            sliders = widget.find_all("li", class_="slider")
+            
+            for slider in sliders:
+                series_data = self.extract_series_data(slider, category_name, widget_title, widget_type)
+                if series_data:
+                    self.series.append(series_data)
+                    found_count += 1
+        
+        return found_count
+    
+    def extract_series_data(self, slider, category_name, widget_title, widget_type):
+        """Extract data series dari slider item"""
+        try:
+            series_data = {
+                "category": category_name,
+                "widget_title": widget_title,
+                "widget_type": widget_type,
+            }
+            
+            article = slider.find("article")
+            if not article:
+                return None
+            
+            # URL
+            link = article.find("a", href=True)
+            if not link:
+                return None
+            
+            href = link.get("href", "")
+            series_data["url"] = href if href.startswith("http") else urljoin(self.base_url, href)
+            
+            # Title
+            title_meta = article.find("meta", itemprop="name")
+            if title_meta:
+                series_data["title"] = title_meta.get("content", "")
+            elif link.get("title"):
+                title_raw = link.get("title", "")
+                series_data["title"] = title_raw.replace("Nonton series ", "").replace(" streaming gratis", "").strip()
+            else:
+                title_elem = article.find("h3") or article.find("h2")
+                series_data["title"] = title_elem.get_text(strip=True) if title_elem else ""
+            
+            # Genre
+            genre_meta = article.find("meta", itemprop="genre")
+            series_data["genre"] = genre_meta.get("content", "") if genre_meta else ""
+            
+            # Rating
+            rating_span = article.find("span", itemprop="ratingValue")
+            series_data["rating"] = rating_span.get_text(strip=True) if rating_span else ""
+            
+            # Poster
+            picture = article.find("picture")
+            if picture:
+                source = picture.find("source", type="image/webp")
+                if source and source.get("srcset"):
+                    series_data["poster"] = source.get("srcset")
+                else:
+                    img = picture.find("img")
+                    series_data["poster"] = img.get("src", "") if img else ""
+            else:
+                img = article.find("img")
+                series_data["poster"] = img.get("src", "") if img else ""
+            
+            # Year
+            year_span = article.find("span", class_="year")
+            if year_span:
+                series_data["year"] = year_span.get_text(strip=True)
+            else:
+                text = article.get_text()
+                year_match = re.search(r'\((\d{4})\)', text)
+                series_data["year"] = year_match.group(1) if year_match else ""
+            
+            # Episode
+            episode_span = article.find("span", class_="episode")
+            if episode_span:
+                episode_text = episode_span.get_text(strip=True)
+                series_data["episode_info"] = episode_text
+                
+                eps_match = re.search(r'(\d+)\s*EPS|EPS\s*(\d+)', episode_text, re.IGNORECASE)
+                if eps_match:
+                    series_data["total_episodes"] = eps_match.group(1) or eps_match.group(2)
+                else:
+                    series_data["total_episodes"] = ""
+            else:
+                series_data["episode_info"] = ""
+                series_data["total_episodes"] = ""
+            
+            # Season
+            season_text = ""
+            duration_spans = article.find_all("span", class_="duration")
+            for span in duration_spans:
+                text = span.get_text(strip=True)
+                if "S." in text or "Season" in text.lower():
+                    season_text = text
+                    break
+            series_data["season"] = season_text
+            
+            # Duration
+            duration_span = article.find("span", class_="duration", itemprop="duration")
+            series_data["duration"] = duration_span.get_text(strip=True) if duration_span else ""
+            
+            # Status
+            status_span = article.find("span", class_="status")
+            series_data["status"] = status_span.get_text(strip=True) if status_span else ""
+            
+            return series_data if series_data.get("url") else None
+            
+        except Exception as e:
+            if self.debug:
+                self.log(f"Error extracting item: {str(e)}", "ERROR")
+            return None
+    
+    def scrape_detail_page(self, series_url):
+        """Scrape detail dari halaman series individual"""
+        detail_data = {}
+        
+        if not series_url:
+            return detail_data
+        
+        html = self.fetch_page(series_url)
+        if not html:
+            return detail_data
+        
+        try:
+            soup = BeautifulSoup(html, "html.parser")
+            
+            # Title clean
+            h1 = soup.find("h1", class_="sr-only")
+            if h1:
+                detail_data["title_detail"] = h1.get_text(strip=True)
+            
+            # Synopsis
+            synopsis = soup.find("div", class_="synopsis")
+            if synopsis:
+                detail_data["synopsis"] = synopsis.get_text(strip=True)
+            
+            # Info container
+            info_div = soup.find("div", class_="info")
+            if info_div:
+                # Cast
+                cast_section = info_div.find("p", string=re.compile("Cast|Pemain", re.IGNORECASE))
+                if cast_section:
+                    cast_links = cast_section.find_next_siblings("a")
+                    if cast_links:
+                        detail_data["cast"] = ", ".join([a.get_text(strip=True) for a in cast_links])
+                
+                # Director
+                director_section = info_div.find("span", string=re.compile("Director|Sutradara", re.IGNORECASE))
+                if director_section:
+                    director_links = director_section.find_next_siblings("a")
+                    if director_links:
+                        detail_data["director"] = ", ".join([a.get_text(strip=True) for a in director_links])
+                
+                # Network
+                network_section = info_div.find("span", string=re.compile("Network|Channel", re.IGNORECASE))
+                if network_section:
+                    network_link = network_section.find_next("a")
+                    if network_link:
+                        detail_data["network"] = network_link.get_text(strip=True)
+                
+                # Country
+                country_section = info_div.find("span", string=re.compile("Country|Negara", re.IGNORECASE))
+                if country_section:
+                    country_links = country_section.find_next_siblings("a")
+                    if country_links:
+                        detail_data["country"] = ", ".join([a.get_text(strip=True) for a in country_links])
+            
+            # Alternative: cari dari meta tags
+            if not detail_data.get("country"):
+                country_meta = soup.find("meta", property="og:locale")
+                if country_meta:
+                    detail_data["country_code"] = country_meta.get("content", "")
+            
+        except Exception as e:
+            if self.debug:
+                self.log(f"Error parsing detail: {str(e)}", "ERROR")
+        
+        return detail_data
+    
+    def get_categories(self):
+        """Ambil kategori series dari menu"""
+        print("\nFetching categories...")
+        
+        html = self.fetch_page(self.base_url)
+        if html is None:
+            return []
+        
+        soup = BeautifulSoup(html, "html.parser")
+        categories = []
+        
+        # Cari dropdown Series
+        series_dropdown = soup.find("a", class_="dropdown-toggle", string=re.compile("Series", re.IGNORECASE))
+        if series_dropdown:
+            parent = series_dropdown.parent
+            dropdown_menu = parent.find("div", class_="dropdown-menu")
+            if dropdown_menu:
+                for link in dropdown_menu.find_all("a", href=True):
+                    href = link.get("href", "")
+                    text = link.get_text(strip=True)
+                    if href and text and href != "#":
+                        full_url = href if href.startswith("http") else urljoin(self.base_url, href)
+                        categories.append({"name": text, "url": full_url})
+        
+        # Fallback
+        if not categories:
+            categories = [
+                {"name": "Latest Series", "url": f"{self.base_url}/latest-series"},
+                {"name": "Homepage", "url": self.base_url},
+            ]
+        
+        print(f"Found {len(categories)} categories:")
+        for i, cat in enumerate(categories, 1):
+            print(f"  {i}. {cat['name']}")
+        
+        return categories
+    
+    def get_total_pages(self, html):
+        """Deteksi total halaman dari pagination"""
+        soup = BeautifulSoup(html, "html.parser")
+        
+        pagination = soup.find("div", class_="pagination") or soup.find("ul", class_="pagination")
+        if pagination:
+            page_links = pagination.find_all("a", href=True)
+            max_page = 1
+            
+            for link in page_links:
+                href = link.get("href", "")
+                # Cari pattern /page/N atau ?page=N
+                match = re.search(r'/page/(\d+)|[?&]page=(\d+)', href)
+                if match:
+                    page_num = int(match.group(1) or match.group(2))
+                    max_page = max(max_page, page_num)
+            
+            return max_page
+        
+        return 1
+    
+    def scrape_category(self, category_url, category_name, max_pages=None, delay=0.5):
+        """Scrape satu kategori dengan pagination"""
+        print(f"\n{'='*60}")
+        print(f"CATEGORY: {category_name}")
+        print(f"URL: {category_url}")
+        print(f"{'='*60}")
+        
+        html = self.fetch_page(category_url)
+        if html is None:
+            return
+        
+        # Parse halaman 1
+        found = self.parse_content_list(html, category_name)
+        print(f"Page 1: Found {found} items")
+        
+        # Cek pagination
+        total_pages = self.get_total_pages(html)
+        if max_pages:
+            total_pages = min(total_pages, max_pages)
+        
+        print(f"Total pages: {total_pages}")
+        
+        # Scrape halaman berikutnya
+        for page in range(2, total_pages + 1):
+            # Build URL untuk halaman berikutnya
+            if "?" in category_url:
+                page_url = f"{category_url}&page={page}"
+            else:
+                page_url = f"{category_url}/page/{page}/"
+            
+            html = self.fetch_page(page_url)
+            if html:
+                found = self.parse_content_list(html, category_name)
+                print(f"Page {page}: Found {found} items")
+            
+            time.sleep(delay)
+        
+        print(f"✓ Finished scraping {category_name}")
+    
+    def scrape_all(self, with_details=False, max_pages_per_category=None, delay=0.5):
+        """Scrape semua kategori series"""
+        categories = self.get_categories()
+        
+        print(f"\n{'='*60}")
+        print(f"STARTING FULL SCRAPE")
+        print(f"Categories: {len(categories)}")
+        print(f"Scrape details: {with_details}")
+        print(f"Max pages per category: {max_pages_per_category or 'All'}")
+        print(f"{'='*60}")
+        
+        # Scrape setiap kategori
+        for i, cat in enumerate(categories, 1):
+            print(f"\n[{i}/{len(categories)}] Processing: {cat['name']}")
+            self.scrape_category(cat['url'], cat['name'], max_pages_per_category, delay)
+            time.sleep(delay)
+        
+        # Remove duplicates berdasarkan URL
+        print(f"\nRemoving duplicates...")
+        unique_series = {}
+        for series in self.series:
+            url = series.get('url')
+            if url and url not in unique_series:
+                unique_series[url] = series
+        
+        self.series = list(unique_series.values())
+        
+        print(f"\n{'='*60}")
+        print(f"SCRAPING PHASE 1 COMPLETE!")
+        print(f"Total unique series: {len(self.series)}")
+        print(f"{'='*60}")
+        
+        # Scrape detail jika diminta
+        if with_details and self.series:
+            print(f"\n{'='*60}")
+            print(f"PHASE 2: SCRAPING DETAILS")
+            print(f"Total series to process: {len(self.series)}")
+            print(f"{'='*60}")
+            
+            for i, series in enumerate(self.series, 1):
+                if series.get('url'):
+                    print(f"\n[{i}/{len(self.series)}] {series.get('title', 'Unknown')}")
+                    detail_data = self.scrape_detail_page(series['url'])
+                    series.update(detail_data)
+                    time.sleep(delay)
+            
+            print(f"\n{'='*60}")
+            print(f"DETAIL SCRAPING COMPLETE!")
+            print(f"{'='*60}")
+    
+    def save_csv(self, filename="series_data.csv"):
+        """Simpan data ke CSV"""
+        if self.series:
+            df = pd.DataFrame(self.series)
+            df.to_csv(filename, index=False, encoding="utf-8-sig")
+            
+            print(f"\n{'='*60}", "SUCCESS")
+            print(f"✓ Data saved to: {filename}", "SUCCESS")
+            print(f"✓ Total rows: {len(df)}", "SUCCESS")
+            print(f"✓ Total columns: {len(df.columns)}", "SUCCESS")
+            print(f"\nColumns:", "SUCCESS")
+            for col in df.columns:
+                print(f"  - {col}", "SUCCESS")
+            print(f"{'='*60}", "SUCCESS")
+            
+            # Statistik
+            print(f"\nSTATISTICS:")
+            if 'year' in df.columns:
+                print(f"  Year range: {df['year'].min()} - {df['year'].max()}")
+            if 'rating' in df.columns:
+                ratings = pd.to_numeric(df['rating'], errors='coerce')
+                print(f"  Avg rating: {ratings.mean():.2f}")
+            if 'category' in df.columns:
+                print(f"\n  Series per category:")
+                for cat, count in df['category'].value_counts().head(10).items():
+                    print(f"    {cat}: {count}")
+        else:
+            print("No data to save", "ERROR")
+    
+    def display_preview(self, n=10):
+        """Tampilkan preview data"""
+        if self.series:
+            df = pd.DataFrame(self.series)
+            print(f"\n{'='*60}")
+            print(f"PREVIEW ({n} items)")
+            print(f"{'='*60}")
+            
+            cols = ['title', 'year', 'rating', 'total_episodes', 'season', 'category']
+            available_cols = [c for c in cols if c in df.columns]
+            
+            print(df.head(n)[available_cols].to_string(index=False))
+            print(f"{'='*60}")
+
+
+# ================================
+# MAIN PROGRAM
+# ================================
+if __name__ == "__main__":
+    base_url = "https://tv1.nontondrama.my"
+    
+    scraper = SeriesScraper(base_url, debug=False)
+    
+    # PILIH MODE:
+    
+    # MODE 1: Scrape tanpa detail (CEPAT - hanya list series)
+    print("\n🚀 MODE: Quick scrape (list only)")
+    scraper.scrape_all(
+        with_details=False,
+        max_pages_per_category=3,  # Ubah None untuk scrape semua halaman
+        delay=0.5
+    )
+    
+    # MODE 2: Scrape dengan detail (LAMBAT - scrape setiap halaman series)
+    # print("\n🚀 MODE: Full scrape (with details)")
+    # scraper.scrape_all(
+    #     with_details=True,
+    #     max_pages_per_category=2,  # Batasi untuk testing
+    #     delay=1
+    # )
+    
+    # Preview
+    scraper.display_preview(10)
+    
+    # Save
+    scraper.save_csv("nontondrama_series_complete.csv")
+    
+    print(f"\n✅ DONE! Total series: {len(scraper.series)}")

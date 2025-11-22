@@ -1,0 +1,203 @@
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin
+import requests
+import pandas as pd
+import time
+import re
+
+class MultiGenreScraper:
+    def __init__(self, base_url):
+        self.base_url = base_url.rstrip("/")
+        self.films = []
+        self.genre_urls = []
+    
+    def fetch_page(self, url):
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        }
+        try:
+            r = requests.get(url, headers=headers, timeout=30)
+            r.raise_for_status()
+            return r.text
+        except Exception as e:
+            print(f"Error mengambil halaman {url}: {e}")
+            return None
+    
+    def get_all_genres(self):
+        """Ambil semua URL genre dari halaman genre"""
+        genre_page = f"{self.base_url}/genre/"
+        print(f"Mengambil daftar genre dari {genre_page}...")
+        
+        html = self.fetch_page(genre_page)
+        if html is None:
+            return []
+        
+        soup = BeautifulSoup(html, "html.parser")
+        
+        # Cari semua link genre (sesuaikan selector dengan struktur situs)
+        # Biasanya ada di sidebar atau list genre
+        genre_links = []
+        
+        # Coba beberapa pattern umum
+        # Pattern 1: Link dengan /genre/ di href
+        for a in soup.select("a[href*='/genre/']"):
+            href = a.get("href", "")
+            if href and "/genre/" in href and href not in genre_links:
+                if href.startswith("http"):
+                    full_url = href
+                else:
+                    full_url = urljoin(self.base_url, href)
+                
+                # Filter agar bukan halaman pagination
+                if "/page/" not in full_url:
+                    genre_name = a.get_text(strip=True)
+                    genre_links.append({
+                        "name": genre_name,
+                        "url": full_url
+                    })
+        
+        # Remove duplikat berdasarkan URL
+        seen = set()
+        unique_genres = []
+        for g in genre_links:
+            if g["url"] not in seen:
+                seen.add(g["url"])
+                unique_genres.append(g)
+        
+        print(f"Ditemukan {len(unique_genres)} genre")
+        return unique_genres
+    
+    def parse_list_page(self, html, genre_name=""):
+        """Parsing semua film di 1 halaman genre"""
+        soup = BeautifulSoup(html, "html.parser")
+        articles = soup.select("article[itemtype='https://schema.org/Movie']")
+        
+        for art in articles:
+            data = {}
+            
+            # Genre dari parameter atau dari meta
+            meta = art.find("meta", itemprop="genre")
+            if genre_name:
+                data["genre"] = genre_name
+            elif meta:
+                data["genre"] = meta["content"]
+            else:
+                data["genre"] = ""
+            
+            # Detail URL
+            a = art.find("a", itemprop="url")
+            if a:
+                href = a.get("href", "")
+                if href.startswith("http"):
+                    data["url"] = href
+                else:
+                    data["url"] = urljoin(self.base_url, href)
+            else:
+                data["url"] = ""
+            
+            # Judul
+            h3 = art.find("h3")
+            data["title"] = h3.get_text(strip=True) if h3 else ""
+            
+            # Poster
+            img = art.find("img")
+            data["poster"] = img.get("src", "") if img else ""
+            
+            self.films.append(data)
+    
+    def get_total_pages(self, html):
+        """Deteksi total halaman otomatis"""
+        soup = BeautifulSoup(html, "html.parser")
+        h3 = soup.find("h3")
+        if not h3:
+            return 1
+        
+        text = h3.get_text(strip=True)
+        match = re.search(r"Halaman\s+\d+\s+dari\s+(\d+)", text)
+        if match:
+            return int(match.group(1))
+        return 1
+    
+    def scrape_single_genre(self, genre_url, genre_name, delay=0.5):
+        """Scrape satu genre"""
+        print(f"\n{'='*60}")
+        print(f"GENRE: {genre_name}")
+        print(f"URL: {genre_url}")
+        print(f"{'='*60}")
+        
+        html = self.fetch_page(genre_url)
+        if html is None:
+            return
+        
+        total_pages = self.get_total_pages(html)
+        print(f"Total halaman: {total_pages}")
+        
+        # Parse halaman 1
+        self.parse_list_page(html, genre_name)
+        
+        # Parse halaman berikutnya
+        for page in range(2, total_pages + 1):
+            url = f"{genre_url.rstrip('/')}/page/{page}/"
+            print(f"  Mengambil halaman {page}/{total_pages}...")
+            html = self.fetch_page(url)
+            if html:
+                self.parse_list_page(html, genre_name)
+            time.sleep(delay)
+        
+        print(f"Film dari genre {genre_name}: selesai")
+    
+    def scrape_all_genres(self, delay=0.5):
+        """Scrape semua genre"""
+        genres = self.get_all_genres()
+        
+        if not genres:
+            print("Tidak ada genre ditemukan!")
+            return
+        
+        print(f"\nAkan melakukan scraping untuk {len(genres)} genre")
+        print("Daftar genre:")
+        for i, g in enumerate(genres, 1):
+            print(f"  {i}. {g['name']}")
+        
+        input("\nTekan Enter untuk melanjutkan...")
+        
+        for i, genre in enumerate(genres, 1):
+            print(f"\n[{i}/{len(genres)}] Memproses genre: {genre['name']}")
+            self.scrape_single_genre(genre['url'], genre['name'], delay)
+            time.sleep(delay * 2)  # Delay lebih lama antar genre
+        
+        print(f"\n{'='*60}")
+        print(f"SELESAI! Total film: {len(self.films)}")
+        print(f"{'='*60}")
+    
+    def save_csv(self, filename="all_films.csv"):
+        if not self.films:
+            print("Tidak ada data untuk disimpan.")
+            return
+        
+        df = pd.DataFrame(self.films)
+        
+        # Remove duplikat berdasarkan URL
+        df_unique = df.drop_duplicates(subset=['url'], keep='first')
+        
+        df_unique.to_csv(filename, index=False, encoding="utf-8-sig")
+        print(f"\nData disimpan ke {filename}")
+        print(f"Total film unik: {len(df_unique)}")
+        print(f"Duplikat dihapus: {len(df) - len(df_unique)}")
+        
+        # Tampilkan statistik per genre
+        print("\nStatistik per genre:")
+        genre_counts = df_unique['genre'].value_counts()
+        for genre, count in genre_counts.items():
+            print(f"  {genre}: {count} film")
+
+
+# ================================
+# PEMAKAIAN
+# ================================
+if __name__ == "__main__":
+    base_url = "https://tv6.lk21official.cc"
+    
+    scraper = MultiGenreScraper(base_url)
+    scraper.scrape_all_genres(delay=0.5)
+    scraper.save_csv("all_films_all_genres.csv")
